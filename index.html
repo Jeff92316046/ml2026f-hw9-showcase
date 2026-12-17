@@ -143,7 +143,8 @@
   const BASELINES = [
     { key: "simple", title: "Simple Baseline", desc: "教育部 4808 常用字", txt: "assets/MOE4808_newline.txt" },
     { key: "medium", title: "Medium Baseline", desc: "Big5 ＋ Big5E",      txt: "assets/big5_bige_newline.txt" },
-    { key: "strong", title: "Strong Baseline", desc: "思源黑體全字",       txt: "assets/NotoSansTC-ExtraLight_newline.txt" },
+    { key: "strong", title: "Strong Baseline", desc: "思源黑體全字",       txt: "assets/NotoSansTC-ExtraLight_newline.txt",
+      also: "assets/big5_bige_newline.txt" },   // 也接受「思源黑體 ∪ Big5」：三個難度生成的字全部打包
   ];
   const MANUSCRIPT = "assets/1151_manuscript.txt";   // 稿紙上的字（手寫）：檢查字數時扣掉；展示區用藍色，其他（電腦生成）用黑色
   const TOL = 10;           // 電腦生成字數差 10 字以內、缺字 10 字以內都算完成
@@ -179,8 +180,9 @@
   }
   const retry = (load) => load().catch(() => load(true));           // 失敗時（例如網路不穩）再試一次
 
-  // 字表：去掉空白字元與重複的字
-  const loadChars = (file) => retry(async () => new Set((await (await get(file)).text()).replace(/\s/gu, "")));
+  // 字表：去掉空白字元與重複的字；同一個檔案只讀一次，讀不到是 null
+  const lists = {};
+  const loadChars = (file) => (lists[file] ??= retry(async () => new Set((await (await get(file)).text()).replace(/\s/gu, ""))).catch(() => null));
 
   // 下載字型。GitHub 有時很慢，所以：
   // 1. 下載過的字型自己存一份（Cache Storage），下次先問伺服器，檔案沒有更新（304）就用存的
@@ -257,14 +259,14 @@
     if (!b.chars) fixes.push(`讀不到字表 ${b.txt}`);
     if (!b.hand) fixes.push(`讀不到手寫字清單 ${MANUSCRIPT}`);
     if (!fixes.length) {
-      const m = b.missing.length;
-      count = fmt(b.gen);
+      const { gen, goal, genExtra, missing } = b.check, m = missing.length;
+      count = fmt(gen);
       miss = fmt(m);
-      countOk = Math.abs(b.gen - b.goal) <= TOL;
+      countOk = Math.abs(gen - goal) <= TOL;
       missOk = m <= TOL;
       if (!(countOk && missOk)) {
-        if (b.genExtra > TOL || b.duplicate) fixes.push("請分別打包不同 baseline 字體");
-        if (m) fixes.push(`缺字內容：${esc(b.missing.slice(0, 40).join(""))}${m > 40 ? "……" : ""}`);
+        if (genExtra > TOL || b.duplicate) fixes.push("請分別打包不同 baseline 字體");
+        if (m) fixes.push(`缺字內容：${esc(missing.slice(0, 40).join(""))}${m > 40 ? "……" : ""}`);
       }
     }
     const done = countOk && missOk, name = esc(b.file);
@@ -272,7 +274,7 @@
     b.card.innerHTML = `<h2>${b.title}<small>字型檔名：${!name ? "（沒有填）" : b.problem ? name : `<a href="${name}">${name}</a>`}</small></h2>
       <div class="status">${done ? "✓完成" : b.file && !b.font && !b.problem ? "無法檢查" : "尚未完成"}</div>
       <ul class="checks">
-        <li${countOk ? ` class="pass"` : ""}>電腦生成字數(${count} / ${b.chars && b.hand ? fmt(b.goal) : "—"})</li>
+        <li${countOk ? ` class="pass"` : ""}>電腦生成字數(${count} / ${b.chars && b.hand ? fmt(b.check.goal) : "—"})</li>
         <li${missOk ? ` class="pass"` : ""}>缺字(${miss})</li></ul>
       ${fixes.length ? `<div class="fix">修正<ul>${fixes.map((t) => `<li>${t}</li>`).join("")}</ul></div>` : ""}`;
   }
@@ -281,14 +283,14 @@
   function renderShowcase(b) {
     const [info, box] = b.section.querySelectorAll(".meta, .glyph-box");
     if (!b.chars) { info.textContent = `讀不到 ${b.txt}`; return; }
-    const chars = [...b.chars], missing = new Set(b.missing);
+    const chars = [...b.chars], missing = new Set(b.shown.missing);
     const hand = chars.filter((c) => b.hand?.has(c)).length;
     info.innerHTML = `<span class="ref">左：標準字（思源黑體）　右：學生字型</span><br>` +
       (b.hand ? `<span class="hand">■ 手寫 ${fmt(hand)} 字</span>　<span class="gen">■ 電腦生成 ${fmt(chars.length - hand)} 字</span>`
               : `讀不到 ${MANUSCRIPT}，無法標示手寫字`) +
       `　·　字表 ${fmt(chars.length)} 字` +
       (missing.size ? "　·　紅底是字型裡沒有的字" : "") +
-      (b.extra ? `　·　字型另外多了 ${fmt(b.extra)} 個字表以外的字` : "") +
+      (b.shown.extra ? `　·　字型另外多了 ${fmt(b.shown.extra)} 個字表以外的字` : "") +
       (b.problem ? `　·　${b.problem}，先用系統字型顯示` : "");
 
     let html = "";
@@ -300,21 +302,32 @@
     box.innerHTML = html;
   }
 
-  // 比對字型裡的字和字表，更新卡片
+  // 拿字型（字的 Set，woff2 或讀不到時是 null）和一份字表比對
+  function judge(list, font, hand) {
+    const isGen = (c) => !hand?.has(c), all = font ? [...font].filter((c) => list.has(c) || !isBlank(c)) : [];
+    return {
+      goal: [...list].filter(isGen).length,                         // 規定的電腦生成字數：3751 / 15888 / 19138（或 21387）
+      gen: all.filter(isGen).length,                                // 字型裡的電腦生成字數
+      genExtra: all.filter((c) => isGen(c) && !list.has(c)).length, // 其中字表以外的字
+      extra: all.filter((c) => !list.has(c)).length,                // 字表以外的字（含手寫字）
+      missing: font ? [...list].filter((c) => !font.has(c)) : [],
+    };
+  }
+
+  // 比對字型裡的字和字表，更新卡片。
+  // Strong 兩種打包都算對：思源黑體字表（19,138），或三個難度生成的字全部打包＝思源黑體 ∪ Big5（21,387），用字數比較接近的那一份判斷
   function update(b, font) {
     b.font = font;
-    const list = [...(b.chars || [])], all = b.chars && font ? [...font].filter((c) => b.chars.has(c) || !isBlank(c)) : [];
-    const isGen = (c) => !b.hand?.has(c), isExtra = (c) => !b.chars.has(c);
-    b.missing = font ? list.filter((c) => !font.has(c)) : [];
-    b.extra = all.filter(isExtra).length;                           // 字表以外的字
-    b.goal = list.filter(isGen).length;                             // 規定的電腦生成字數：3751 / 15888 / 19138
-    b.gen = all.filter(isGen).length;                               // 字型裡的電腦生成字數
-    b.genExtra = all.filter((c) => isGen(c) && isExtra(c)).length;  // 其中字表以外的字
+    if (b.chars) {
+      const [shown, wide] = [b.chars, b.wide].map((list) => list && judge(list, font, b.hand));
+      b.shown = shown;                                              // 展示區照原本的字表
+      b.check = wide && Math.abs(wide.gen - wide.goal) < Math.abs(shown.gen - shown.goal) ? wide : shown;
+    }
     renderCard(b);
   }
 
   /* ---------- 開始 ---------- */
-  const manuscript = loadChars(MANUSCRIPT).catch(() => null);
+  const manuscript = loadChars(MANUSCRIPT);
 
   async function run(b) {
     b.file = meta(b.key);
@@ -324,7 +337,9 @@
       <h3>${b.title}：${b.desc}</h3><div class="meta">讀取中…</div><div class="glyph-box" style="font-family: hw9-${b.key}, serif"></div></section>`);
     b.section = $("page").lastElementChild;
 
-    [b.chars, b.hand] = await Promise.all([loadChars(b.txt).catch(() => null), manuscript]);
+    let also;
+    [b.chars, b.hand, also] = await Promise.all([loadChars(b.txt), manuscript, b.also && loadChars(b.also)]);
+    if (b.chars && also) b.wide = new Set([...b.chars, ...also]);
     b.problem = b.file ? "" : "未繳交";
     if (b.file) {
       await retry((again) => loadFont(b, again)).catch((e) => {
